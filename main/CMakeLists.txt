@@ -11,6 +11,7 @@ idf_component_register(
          "wifi/wifi_server.c"
          "led/led_indicator.c"
          "led/led_effects.c"
+         "led/led_ws2812_v6.c"
          "board_test/board_test.c"
          "examples/example_i2c_scan.c"
          "examples/example_adc.c"

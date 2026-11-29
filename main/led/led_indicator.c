@@ -10,6 +10,7 @@
 #include <math.h>
 #include <string.h>
 #ifdef ESP_PLATFORM
+#include "led_ws2812_v6.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -112,6 +113,9 @@ static esp_err_t render_single_pixel(int pixel)
 
 void led_init(void)
 {
+#ifdef ESP_PLATFORM
+    esp_err_t err = led_ws2812_v6_new(LED_STRIP_GPIO, DIRECTION_LED_COUNT, &s_led_strip);
+#else
     const led_strip_config_t strip_config = {
         .strip_gpio_num = LED_STRIP_GPIO,
         .max_leds = DIRECTION_LED_COUNT,
@@ -133,6 +137,7 @@ void led_init(void)
 
     esp_err_t err = led_strip_new_rmt_device(&strip_config, &rmt_config,
                                               &s_led_strip);
+#endif
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "WS2812 init failed on GPIO %d: %s",
                  LED_STRIP_GPIO, esp_err_to_name(err));
@@ -141,9 +146,8 @@ void led_init(void)
     }
 
     led_all_off();
-    ESP_LOGI(TAG, "WS2812 initialized (GPIO %d, %d pixels, DMA=%d, symbols=%u)",
-             LED_STRIP_GPIO, DIRECTION_LED_COUNT, (int)rmt_config.flags.with_dma,
-             (unsigned)rmt_config.mem_block_symbols);
+    ESP_LOGI(TAG, "WS2812B-2020-V6 initialized (GPIO %d, %d pixels, DMA, 20MHz, bit=1.25us, reset=320us)",
+             LED_STRIP_GPIO, DIRECTION_LED_COUNT);
 }
 
 void led_all_off(void)

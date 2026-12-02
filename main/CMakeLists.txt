@@ -1,6 +1,8 @@
 idf_component_register(
     SRCS "main.c"
          "doa/gcc_phat.c"
+         "doa/noise_calibration.c"
+         "doa/noise_cal_service.c"
          "doa/doa_display_gate.c"
          "doa/doa_led_scene.c"
          "doa/doa_event.c"
@@ -53,6 +55,10 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
     # sqrtf 改用硬件指令 (结果仍是 IEEE 正确舍入, 不改变数值语义)
     -fno-math-errno
 )
+
+# Optimize the hot steering/correlation loops without changing IEEE math or
+# turning on fast-math. Keep enough processing headroom for a 21.3ms frame.
+set_source_files_properties("doa/gcc_phat.c" PROPERTIES COMPILE_OPTIONS "-O3")
 
 # Use the already bundled ESP-DSP S3 FFT kernel for real-time DOA. Only this
 # source enables the DSP backend; the classifier keeps its existing backend.

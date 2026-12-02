@@ -225,5 +225,21 @@ int main(void)
     }
     if (!result.valid || circular_error(result.angle_deg, 180) > 10) return 9;
     gcc_phat_set_instant_enabled(true);
+    /* A saved PSD is validated transactionally and survives reset/rate setup.
+     * It must neither absorb a source through automatic learning nor change
+     * four-channel phase/delay geometry. */
+    static float calibrated[4][GCC_NOISE_BINS];
+    for (int ch = 0; ch < 4; ++ch)
+        for (int k = 0; k < GCC_NOISE_BINS; ++k) calibrated[ch][k] = .000001f;
+    if (!gcc_phat_apply_noise_profile(calibrated, 48000, 1024)) return 10;
+    calibrated[3][12] = NAN;
+    if (gcc_phat_apply_noise_profile(calibrated, 48000, 1024)) return 11;
+    gcc_phat_set_noise_learning(true); /* A manual profile disables auto overwrite. */
+    for (int frame = 0; frame < 20; ++frame) {
+        make_signal(90, 1024, 48000);
+        gcc_phat_estimate_4ch(mics, 1024, 48000, &result);
+    }
+    if (!result.valid || circular_error(result.angle_deg, 90) > 10) return 12;
+    if (!isfinite(gcc_phat_frame_power(0, 10)) || !isnan(gcc_phat_frame_power(4, 10))) return 13;
     return 0;
 }

@@ -68,13 +68,20 @@ body{
 .tr:last-child{border-bottom:none}
 .tr .tl{color:#8b949e}
 .tr .tv{font-weight:600}
+.cal-card{grid-column:1/-1}
+.cal-card p{font-size:13px;color:#8b949e;line-height:1.7;margin-bottom:12px}
+.cal-card button{background:#238636;border:1px solid #3fb950;border-radius:6px;color:white;padding:9px 14px;cursor:pointer;margin-right:8px}
+.cal-card button.secondary{background:#21262d;border-color:#484f58}
+.cal-card button:disabled{opacity:.45;cursor:default}
+.cal-card progress{width:100%;height:12px;margin:12px 0;accent-color:#3fb950}
+#calStatus{font-size:14px;line-height:1.6}
 @media(max-width:680px){.grid{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
 <div class="hdr">
     <h1>鸟类声音检测与定位</h1>
-    <div class="sub">ESP32-S3 | ES7210 | 4麦克风阵列 (r=25mm)</div>
+    <div class="sub">ESP32-S3 | ES7210 | 4麦克风阵列 (r=40mm)</div>
 </div>
 <div class="conn">
     <span class="dot" id="cDot"></span>
@@ -117,11 +124,21 @@ body{
     <!-- System -->
     <div class="card">
         <div class="card-t">系统</div>
-        <div class="tr"><span class="tl">阵列半径</span><span class="tv">25 mm</span></div>
-        <div class="tr"><span class="tl">麦克风间距</span><span class="tv">50 mm</span></div>
+        <div class="tr"><span class="tl">阵列半径</span><span class="tv">40 mm</span></div>
+        <div class="tr"><span class="tl">对径麦克风间距</span><span class="tv">80 mm</span></div>
         <div class="tr"><span class="tl">通道</span><span class="tv">4-ch TDM</span></div>
         <div class="tr"><span class="tl">阈值</span><span class="tv">0.60</span></div>
         <div class="tr"><span class="tl">检测次数</span><span class="tv" id="dCnt">0</span></div>
+    </div>
+    <div class="card cal-card" id="calCard">
+        <div class="card-t">底噪校准</div>
+        <p>把板子放在安静处，保持供电和音量设置不变。点击开始，或在系统启动后长按 BOOT 3 秒。
+        松开按键后保持安静、不要触碰板子。准备 3 秒，采集约 15 秒；检测到干扰会延长，最多采集 30 秒。
+        期间方向灯暂时熄灭，成功后自动保存并恢复检测。重新校准会覆盖旧结果，失败或取消保留旧结果。</p>
+        <button id="calStart" disabled>开始 / 重新校准</button>
+        <button id="calCancel" class="secondary" disabled>取消</button>
+        <progress id="calProgress" max="100" value="0" aria-label="底噪校准进度"></progress>
+        <div id="calStatus" role="status" aria-live="polite">正在读取校准状态…</div>
     </div>
 </div>
 <script>
@@ -216,6 +233,46 @@ function connectSSE(){
     };
 }
 connectSSE();
+
+/* Poll independently of SSE: calibration remains observable while DOA pauses.
+ * One pending poll at a time; network errors release buttons only after a new
+ * successful status read, preventing accidental duplicate commands. */
+var calStart=document.getElementById('calStart'),calCancel=document.getElementById('calCancel');
+var calPending=false;
+function showCalibration(s){
+    var busy=['preparing','measuring','saving'].indexOf(s.state)>=0;
+    calStart.disabled=calPending||!s.available||busy||!s.storage;
+    calCancel.disabled=calPending||!s.available||!busy||s.state==='saving';
+    document.getElementById('calProgress').value=s.progress;
+    var messages={idle:s.saved?'已加载保存的底噪校准':'尚未手动校准，使用原有自动底噪估计',
+        preparing:'准备中，请松开按键并保持安静…',measuring:'正在采集底噪 '+s.progress+'%，请勿说话或触碰板子',
+        saving:'正在保存校准结果…',done:'校准完成，已保存，检测已恢复',
+        cancelled:'已取消，保留之前的校准结果',failed:s.error==='save_failed'?'保存失败，保留之前的结果':'校准未通过，请检查环境是否安静以及四颗麦克风是否正常'};
+    document.getElementById('calStatus').textContent=!s.available?'当前模式或音频硬件不支持底噪校准':
+        !s.storage?'存储不可用，暂时无法保存校准结果':messages[s.state]||'未知校准状态';
+}
+async function calibrationCommand(command){
+    if(calPending)return;
+    calPending=true;calStart.disabled=calCancel.disabled=true;
+    try{
+        var r=await fetch('/api/noise-calibration/'+command,{method:'POST',cache:'no-store'});
+        if(!r.ok)throw new Error('request');
+        var s=await r.json();calPending=false;showCalibration(s);
+    }catch(e){calPending=false;document.getElementById('calStatus').textContent='请求未确认，请等待状态刷新';}
+}
+calStart.onclick=function(){calibrationCommand('start');};
+calCancel.onclick=function(){calibrationCommand('cancel');};
+async function pollCalibration(){
+    if(!calPending){
+        try{
+            var r=await fetch('/api/noise-calibration',{cache:'no-store'});
+            if(!r.ok)throw new Error('status');
+            showCalibration(await r.json());
+        }catch(e){calStart.disabled=calCancel.disabled=true;document.getElementById('calStatus').textContent='连接中断，校准若已开始会继续，请重新连接后查看';}
+    }
+    setTimeout(pollCalibration,700);
+}
+pollCalibration();
 </script>
 </body>
 </html>

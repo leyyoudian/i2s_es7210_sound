@@ -4,6 +4,8 @@
 
 ESP32-S3 + ES7210 四麦开发板固件，支持 **实时声源定位** 和 **端侧声音识别** 两种编译模式。默认运行声源定位；不配置 Wi-Fi 也能离线使用灯环。
 
+**2026-12-02 更新**：新增BOOT长按/网页底噪校准、断电保存与FFT频谱底噪加权，调整增益并优化弱声处理与采样实时性。具体改动和验证限制见[更新记录](CHANGELOG.md)。
+
 **硬件也已开源**：原理图、PCB 等硬件设计见[嘉立创开源广场硬件项目](https://oshwhub.com/ley6666/project_labyaziz?jspm=hub.zy.zp.gc1___hub.hm.zp&jlc_vid=RlAPAQBWQFJdUgUFTlFbVlxSEQUPAwFUR1UMBAEHRwAxVlNfQ1hWUFBXRlJWUDsOAxUeFF5JWBYZEEoEHg8JSQcJGk4xDxASBxJUSEsJBAkZDxEEWQIBCg%3D%3D)。本仓库提供配套固件、测试和调试工具。
 
 > 🚀 **刚拿到板子？** 从 [docs/使用指南.md](docs/使用指南.md) 开始：开箱 → 上电 → 连 Wi-Fi → 手机看面板，5 分钟跑起来。
@@ -140,6 +142,10 @@ Wi-Fi 连接 → I2C×2 排针扫描 → ADC×2 读取 → RGB 灯环 → 蜂鸣
 - 本板不含 DAC，ES7210 仅做录音（无回放）
 
 ## 测试、参数与诊断
+
+- [3米降音量调试](docs/3米降音量调试_2026-12-02.md)：10段真实录音、26个播放组合，弱声门限及IRAM实时处理改进；含漏检和验证限制。
+
+- [底噪校准](docs/底噪校准.md)：正常启动后长按BOOT 3秒或在网页重新校准，保存本板四路底噪；定位模式增益36dB模拟、+6dB数字。
 
 - [新人开发指南](docs/新人指南.md)：构建、测试命令与日志字段。
 - [参数与动态灯效说明](docs/参数与动态灯效说明.md)：连续绕圈、主灯/尾灯、模式和参数。

@@ -50,6 +50,12 @@ typedef struct {
 void gcc_phat_init(int frame_len);
 void gcc_phat_reset_history(void);
 void gcc_phat_set_noise_learning(bool enabled);
+/* Calibration API: audio task only. Power is the same Hann-windowed FFT
+ * magnitude squared already used by SRP, with no per-channel phase changes. */
+#define GCC_NOISE_BINS (GCC_FFT_SIZE / 2 + 1)
+float gcc_phat_frame_power(unsigned channel, unsigned bin);
+bool gcc_phat_apply_noise_profile(const float power[4][GCC_NOISE_BINS],
+                                   int sample_rate, int frame_len);
 void gcc_phat_set_instant_enabled(bool enabled);
 /* 调整 SRP 分数轮廓 EMA 系数: 小值 = 长积分 (持续声源抗反射), 大值 = 快响应 */
 void gcc_phat_set_score_ema_alpha(float alpha);

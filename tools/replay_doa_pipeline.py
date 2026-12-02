@@ -31,10 +31,11 @@ def function(source,name):
     return source[start:end]+'\n'
 
 
-def build(variant):
+def build(variant, transform=None):
     main=(ROOT/'main/main.c').read_text(encoding='utf8')
     gcc=(ROOT/'main/doa/gcc_phat.c').read_text(encoding='utf8')
     tracker=(ROOT/'main/doa/doa_tracker.c').read_text(encoding='utf8')
+    if transform is not None: main,gcc=transform(main,gcc)
     defines='\n'.join(line for line in main.splitlines() if line.startswith('#define '))
     helper='\n'.join(function(main,n) for n in ['bandpass_for_gcc_i16','calc_rms_norm_i16',
                          'calc_peak_block_rms_norm_i16','update_source_active','count_clipped',
@@ -42,11 +43,20 @@ def build(variant):
     a=main.index('        /* ---- GCC-PHAT 声源定位 (预滤波后) ---- */')
     b=main.index('#elif APP_MODE == APP_MODE_SOUND_CLASSIFY',a)
     loop=main[a:b]
+    # Explicit calibration is run separately in offline benches. Exclude only
+    # its device I/O branch; keep the actual filtering/gating/tracking code.
+    cal_start=loop.find('        if (calibrating) {')
+    if cal_start>=0:
+        brace=loop.index('{',cal_start);end=brace+1;depth=1
+        while depth:
+            depth+=(loop[end]=='{')-(loop[end]=='}');end+=1
+        loop=loop[:cal_start]+loop[end:]
+    loop=loop.replace(' && !calibrating','')
     nf_a=main.index('static const float s_nf_mic_pos_m')
     nf_b=main.index('};',nf_a)+2
     suffix='''
 __declspec(dllexport) void replay_gcc_reset(void) {
-    s_noise_initialized=false;s_steering_rate=0;s_score_ema_alpha=.33f;
+    s_noise_initialized=false;s_noise_calibrated=false;s_steering_rate=0;s_score_ema_alpha=.33f;
     s_instant_enabled=true;gcc_phat_init(1024);gcc_phat_reset_history();
 }
 float replay_center_score(void) {
@@ -55,6 +65,13 @@ float replay_center_score(void) {
         sum+=s_pair_weight[p]*s_corr[p][0];weights+=s_pair_weight[p];
     }
     return weights>0?sum/weights:0;
+}
+__declspec(dllexport) void replay_power(float *out) {
+    for(unsigned ch=0;ch<4;ch++)for(unsigned k=0;k<GCC_NOISE_BINS;k++)
+        out[ch*GCC_NOISE_BINS+k]=gcc_phat_frame_power(ch,k);
+}
+__declspec(dllexport) void replay_apply_profile(float *power) {
+    gcc_phat_apply_noise_profile((const float (*)[GCC_NOISE_BINS])power,48000,1024);
 }
 '''
     wrapper='''
@@ -139,6 +156,8 @@ __declspec(dllexport) void replay_pipeline_frame(const int16_t *pcm,float *out) 
             cwd=folder,env=env,capture_output=True,text=True,encoding='utf8',errors='replace')
         if result.returncode:raise RuntimeError(result.stdout+result.stderr)
     lib=ctypes.CDLL(str(dll));lib.replay_pipeline_frame.argtypes=[ctypes.POINTER(ctypes.c_int16),ctypes.POINTER(ctypes.c_float)]
+    lib.replay_power.argtypes=[ctypes.POINTER(ctypes.c_float)]
+    lib.replay_apply_profile.argtypes=[ctypes.POINTER(ctypes.c_float)]
     return lib
 
 

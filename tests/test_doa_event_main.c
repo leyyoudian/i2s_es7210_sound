@@ -29,6 +29,8 @@ int main(void)
         if (doa_event_needs_instant_analysis(true, frame, .005f,
                                             .012f, .011f, .0008f)) return 5;
     }
+    if (doa_event_needs_instant_analysis(false, .0009f, .0009f,
+                                        .0015f, .0015f, .0008f)) return 11;
     if (!doa_event_needs_instant_analysis(false, .002f, .001f,
                                           .005f, .002f, .0008f)) return 6;
     if (!doa_event_needs_instant_analysis(true, .020f, .004f,

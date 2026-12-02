@@ -27,6 +27,7 @@ def main():
     ap.add_argument('--offset',type=int,default=0)
     ap.add_argument('--count',type=int,default=4)
     ap.add_argument('--gain',type=float,default=1)
+    ap.add_argument('--channel',choices=['both','left','right'],default='both')
     ap.add_argument('--quiet-seconds',type=float,default=3)
     ap.add_argument('--out',type=Path,required=True)
     args=ap.parse_args()
@@ -36,8 +37,10 @@ def main():
     if args.manifest:
         items=json.loads(args.manifest.read_text(encoding='utf8'))
         for item in items[args.offset:args.offset+args.count]:
-            path,duration=playback_file(item,args.gain)
-            prepared.append(dict(name=item['name'],wav=str(path),start=next_time,duration=duration))
+            gain=item.get('gain',args.gain)
+            path,duration=playback_file(item,gain,args.channel)
+            prepared.append(dict(name=item['name'],wav=str(path),start=next_time,duration=duration,
+                                 gain=gain,channel=args.channel))
             next_time+=duration+1.5
     duration=next_time+2 if prepared else args.quiet_seconds
     frames=0
@@ -47,7 +50,12 @@ def main():
     previous_sequence=None
     current_clip=0
     epoch=0
-    with serial.Serial(args.port,115200,timeout=.025) as ser, wave.open(str(args.out),'wb') as wav:
+    interrupted=None
+    ser=serial.Serial(port=None,baudrate=115200,timeout=.025)
+    ser.dtr=ser.rts=False
+    ser.port=args.port
+    with ser, wave.open(str(args.out),'wb') as wav:
+        # Serial(None) is opened on context entry only when a port was set.
         wav.setparams((4,2,48000,0,'NONE','not compressed'))
         ser.write(b'S')
         drain=time.monotonic()+.8
@@ -91,15 +99,20 @@ def main():
                                         overflow=overflow))
                     wav.writeframesraw(payload)
                     frames+=n
+        except serial.SerialException as error:
+            interrupted=str(error)
         finally:
-            ser.write(b'S')
+            try:ser.write(b'S')
+            except serial.SerialException:pass
             winsound.PlaySound(None,0)
     result=dict(sample_rate=48000,channels=4,frames=frames,recorded_seconds=frames/48000,
                 crc_errors=crc_errors,sequence_gaps=gaps,
                 dma_overflows=max((p['overflow'] for p in packets),default=0),
-                clips=prepared,packets=packets)
+                interrupted=interrupted,clips=prepared,packets=packets)
     args.out.with_suffix('.json').write_text(json.dumps(result,indent=2),encoding='utf8')
     print(json.dumps({k:v for k,v in result.items() if k not in ('clips','packets')}),flush=True)
+    if interrupted:
+        raise RuntimeError('USB capture interrupted; only the CRC/sequence-checked prefix exists, not a full test')
     if crc_errors or gaps or result['dma_overflows']:
         raise RuntimeError('Capture has losses; do not treat the WAV as continuous')
 

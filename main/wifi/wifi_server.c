@@ -6,11 +6,14 @@
  */
 
 #include "wifi_server.h"
+#include "doa/noise_cal_service.h"
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -30,6 +33,9 @@ static int s_wifi_retry_count = 0;
 
 /* HTTP 服务器句柄 */
 static httpd_handle_t s_httpd = NULL;
+typedef struct { float angle, bird, noise; bool detected; } web_observation_t;
+static QueueHandle_t s_web_latest;
+static void web_sender_task(void *arg);
 
 /* SSE 客户端 socket fd (-1 表示空闲) */
 #define MAX_SSE_CLIENTS  4
@@ -222,15 +228,45 @@ static esp_err_t handler_sse(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* These handlers only queue a request/read a snapshot. Audio and NVS never
+ * run in the HTTP server task, and duplicate starts return 409. */
+static esp_err_t handler_noise_status(httpd_req_t *req)
+{
+    char json[256];
+    noise_cal_service_json(json, sizeof(json));
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, json);
+}
+
+static esp_err_t handler_noise_command(httpd_req_t *req)
+{
+    bool cancel = req->user_ctx != NULL;
+    if (!noise_cal_service_request(cancel)) {
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"error\":\"unavailable_or_busy\"}");
+    }
+    return handler_noise_status(req);
+}
+
 static void start_http_server(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.lru_purge_enable = true;
     cfg.max_open_sockets = 7;
+    cfg.send_wait_timeout = 1;
 
     if (httpd_start(&s_httpd, &cfg) != ESP_OK) {
         ESP_LOGE(TAG, "HTTP 服务器启动失败");
         return;
+    }
+    s_web_latest = xQueueCreate(1, sizeof(web_observation_t));
+    if (!s_web_latest || xTaskCreatePinnedToCore(web_sender_task, "web_sender", 4096,
+                                               NULL, 2, NULL, 0) != pdPASS) {
+        if (s_web_latest) vQueueDelete(s_web_latest);
+        s_web_latest = NULL;
+        ESP_LOGE(TAG, "Live web sender unavailable; audio continues without network blocking");
     }
 
     httpd_uri_t uri_root = {
@@ -248,6 +284,14 @@ static void start_http_server(void)
         .user_ctx = NULL
     };
     httpd_register_uri_handler(s_httpd, &uri_sse);
+    const httpd_uri_t calibration_uris[] = {
+        {.uri = "/api/noise-calibration", .method = HTTP_GET, .handler = handler_noise_status},
+        {.uri = "/api/noise-calibration/start", .method = HTTP_POST, .handler = handler_noise_command},
+        {.uri = "/api/noise-calibration/cancel", .method = HTTP_POST,
+         .handler = handler_noise_command, .user_ctx = (void *)1},
+    };
+    for (unsigned i = 0; i < sizeof(calibration_uris) / sizeof(calibration_uris[0]); ++i)
+        ESP_ERROR_CHECK(httpd_register_uri_handler(s_httpd, &calibration_uris[i]));
 
     ESP_LOGI(TAG, "HTTP 服务器已启动 (端口 %d)", cfg.server_port);
 }
@@ -272,7 +316,7 @@ void wifi_server_set_mode(const char *mode)
     s_app_mode = mode;
 }
 
-void wifi_server_push_data(float angle, float bird_conf,
+static void wifi_server_send_data(float angle, float bird_conf,
                            float noise_conf, bool bird_detected)
 {
     if (!s_httpd) return;
@@ -297,4 +341,21 @@ void wifi_server_push_data(float angle, float bird_conf,
             s_sse_fds[i] = -1;
         }
     }
+}
+
+static void web_sender_task(void *arg)
+{
+    (void)arg;
+    web_observation_t data;
+    while (xQueueReceive(s_web_latest, &data, portMAX_DELAY) == pdTRUE)
+        wifi_server_send_data(data.angle, data.bird, data.noise, data.detected);
+}
+
+void wifi_server_push_data(float angle, float bird_conf, float noise_conf, bool bird_detected)
+{
+    /* Latest-value mailbox: a browser's slow TCP receive must never stall
+     * the I2S consumer. Only the Core0 sender formats floats/writes sockets. */
+    if (!s_web_latest) return;
+    web_observation_t data = {angle, bird_conf, noise_conf, bird_detected};
+    xQueueOverwrite(s_web_latest, &data);
 }

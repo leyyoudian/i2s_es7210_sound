@@ -16,7 +16,7 @@
 /* 低声压补充路径：归一化RMS、空间分数、置信、镜像、共模差值同时满足。
  * 不建议为追求“有灯”单独降低某项，否则环境噪声容易出现随机方向。 */
 #define WEAK_SPATIAL_RMS_MIN        .0003f /* int16满量程归一化带内RMS绝对下限 */
-#define WEAK_SPATIAL_RMS_RATIO      1.3f   /* 带内RMS/背景RMS，不是功率比 */
+#define WEAK_SPATIAL_RMS_RATIO      1.2f   /* 3m实录弱声补充；仍联合检查共模差值、镜像和置信 */
 #define WEAK_SPATIAL_SCORE_MIN      .010f  /* PHAT相关分数，非声压和概率 */
 #define WEAK_SPATIAL_CONF_MIN       .16f   /* 空间峰相对其它独立峰的区分度 */
 #define WEAK_SPATIAL_MIRROR_MAX     .60f   /* 对侧分数/主峰分数上限 */
@@ -51,10 +51,16 @@ bool doa_event_needs_instant_analysis(bool source_active, float frame_rms,
                                      float previous_frame_rms, float transient_rms,
                                      float previous_transient_rms, float noise_rms)
 {
-    if (!source_active) return true;
     if (!isfinite(frame_rms) || !isfinite(previous_frame_rms) ||
         !isfinite(transient_rms) || !isfinite(previous_transient_rms) ||
         !isfinite(noise_rms)) return false;
+    /* Idle is not an onset. Running six extra inverse FFTs on every idle
+     * frame can exceed the 21.3ms budget and prevent weak sources acquiring.
+     * Retain the cold-start weak-tap path only when its energy/crest tests
+     * could actually pass; continuous weak sources use integrated SRP. */
+    if (!source_active && frame_rms >= WEAK_TAP_FRAME_RMS_MIN &&
+        transient_rms >= WEAK_TAP_TRANSIENT_MIN &&
+        transient_rms >= frame_rms * WEAK_TAP_PEAK_RATIO_MIN) return true;
     /* Require an actual energy rise above the preceding frame AND noise.
      * This leaves the second FFT/profile pass off during steady music. */
     return (frame_rms >= fmaxf(previous_frame_rms * 2.5f, noise_rms * 4.0f)) ||

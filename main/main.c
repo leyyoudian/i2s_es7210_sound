@@ -34,6 +34,7 @@
 #include "es7210.h"
 
 #include "doa/gcc_phat.h"
+#include "doa/noise_cal_service.h"
 #include "doa/doa_display_gate.h"
 #include "doa/doa_led_scene.h"
 #include "doa/doa_event.h"
@@ -90,11 +91,12 @@ static void run_bird_doa_demo(void);
 #define ES7210_ADDR_MIN                 (0x40)                             /* 探测起点，7位地址 */
 #define ES7210_ADDR_MAX                 (0x43)                             /* 探测终点，包含本地址 */
 #define ES7210_I2C_CLK_HZ               (100000)                           /* I2C时钟Hz；100kHz提高布线容错 */
-#define ES7210_GAIN                     (ES7210_MIC_GAIN_30DB)             /* 模拟麦增益30dB；增大同时增加削顶风险 */
+#define ES7210_GAIN                     (ES7210_MIC_GAIN_36DB)             /* 模拟增益36dB；优先在ADC前放大弱信号 */
 #define ES7210_BIAS                     (ES7210_MIC_BIAS_2V87)             /* 麦克风偏置电压2.87V */
-/* 数字音量+12dB，保留当前实机值。提高会同时放大声音和噪声，不能凭空
- * 改善模拟信噪比，且强瞬态更容易削顶；不要用数字音量代替声学定位校准。 */
-#define ES7210_VOL                      (12)                               /* 数字音量dB，保持已验收值+12dB */
+/* 数字音量降为+6dB：36+6=42dB，与原30+12总增益接近。
+ * ADC前放大增加6dB，避免纯靠数字放大；这不能改善麦克风自身信噪比。
+ * 模拟级的过载余量也会减少，实测需检查强声削顶，不能声称必然增加距离。 */
+#define ES7210_VOL                      (6)                                /* 数字增益+6dB，与本机底噪校准绑定 */
 
 /* ================================================================ */
 /*  处理参数                                                         */
@@ -143,7 +145,7 @@ static void run_bird_doa_demo(void);
 
 /* 跟踪有效性 (localization_valid) 的能量门限: 同样改为带内 SNR 自适应 */
 #define DOA_TRACK_MIN_ENERGY_ABS        (0.0004f)                          /* 普通跟踪最低带内RMS，弱空间证据可走补充路径 */
-#define DOA_TRACK_MIN_ENERGY_RATIO      (1.6f)                             /* 普通跟踪RMS/背景比 */
+#define DOA_TRACK_MIN_ENERGY_RATIO      (1.2f)                             /* 3m实录回归：弱声跟踪RMS/背景比；仍需空间置信/镜像检查 */
 
 /* Foreground-weighted SRP score floor, combined with adaptive energy,
  * peak competition and opposite-direction checks. */
@@ -861,6 +863,7 @@ static void audio_task(void *arg)
     bool last_source_active = false;
     unsigned onset_log_frames = 0;
     uint32_t last_rx_overflows = 0;
+    bool was_calibrating = false;
 
     while (1) {
         size_t bytes_read = 0;
@@ -909,6 +912,20 @@ static void audio_task(void *arg)
         float rms = fmaxf(fmaxf(rms0, rms1), fmaxf(rms2, rms3));
 
 #if APP_MODE == APP_MODE_SOUND_LOCALIZATION
+        bool calibrating = noise_cal_service_poll((uint32_t)(esp_timer_get_time() / 1000));
+        if (calibrating != was_calibrating) {
+            gcc_phat_reset_history();
+            doa_tracker_init(&s_doa_tracker, DOA_TRACK_MIN_CONF);
+            s_doa_tracker.acquisition_frames = 5U;
+            doa_display_gate_init(&s_doa_display_gate);
+            doa_led_scene_init(&s_doa_led_scene);
+            s_source_active = s_rms_valid = s_led_lit = false;
+            s_source_hold_frames = s_source_idle_frames = s_led_hold_frames = 0;
+            s_sustained_frames = 0;
+            s_previous_frame_rms = s_previous_transient_rms = 0;
+            led_all_off();
+            was_calibrating = calibrating;
+        }
         /* ---- GCC-PHAT 声源定位 (预滤波后) ---- */
         for (int ch = 0; ch < CHAN_NUM; ch++) {
             bandpass_for_gcc_i16(s_ch[ch], s_ch_gcc[ch], frames, &s_gcc_filter[ch]);
@@ -926,10 +943,10 @@ static void audio_task(void *arg)
         bool analyze_instant = doa_event_needs_instant_analysis(
             s_source_active, rms, s_previous_frame_rms, transient_rms,
             s_previous_transient_rms, s_rms_floor);
-        gcc_phat_set_instant_enabled(analyze_instant);
+        gcc_phat_set_instant_enabled(analyze_instant && !calibrating);
         s_previous_frame_rms = rms;
         s_previous_transient_rms = transient_rms;
-        gcc_phat_set_noise_learning(!s_source_active);
+        gcc_phat_set_noise_learning(!s_source_active && !calibrating);
         /* Clear the old source once after silence. Repeating this every idle
          * frame would prevent weak coherent observations from integrating. */
         if (s_source_idle_frames == 6U) gcc_phat_reset_history();
@@ -941,6 +958,20 @@ static void audio_task(void *arg)
                                  calc_rms_norm_i16(s_ch_gcc[1], frames)),
                            fmaxf(calc_rms_norm_i16(s_ch_gcc[2], frames),
                                  calc_rms_norm_i16(s_ch_gcc[3], frames)));
+        if (calibrating) {
+            float calibration_rms[4];
+            for (int ch = 0; ch < 4; ++ch) calibration_rms[ch] = calc_rms_norm_i16(s_ch_gcc[ch], frames);
+            bool clipped = frames != FRAME_LEN;
+            for (int ch = 0; ch < 4; ++ch) clipped |= count_clipped(s_ch[ch], frames) > 0;
+            noise_cal_service_feed((uint32_t)(esp_timer_get_time() / 1000), calibration_rms, clipped);
+            /* FFT data are used for calibration only. Keep direction lamps
+             * off so the quiet room is not displayed as a moving source. */
+            if ((xTaskGetTickCount() - last_ui_push_tick) >= pdMS_TO_TICKS(UI_PUSH_PERIOD_MS)) {
+                wifi_server_push_data(s_doa_angle, 0, 1, false);
+                last_ui_push_tick = xTaskGetTickCount();
+            }
+            continue;
+        }
         float doa_energy = fmaxf(brms, transient_rms * 0.50f);
         bool weak_evidence = doa_event_has_weak_spatial_evidence(
             srp_valid, brms, s_rms_floor, doa_result.score,
@@ -1302,6 +1333,13 @@ static void run_bird_doa_demo(void)
     /* 算法与模型初始化 (按模式) */
 #if APP_MODE == APP_MODE_SOUND_LOCALIZATION
     gcc_phat_init(FRAME_LEN);
+    const noise_cal_capture_t capture = {
+        .sample_rate = SAMPLE_RATE, .frame_len = FRAME_LEN, .fft_size = GCC_FFT_SIZE,
+        .analog_gain = ES7210_GAIN, .digital_gain = ES7210_VOL, .mic_bias = ES7210_BIAS,
+        .highpass = GCC_HP_ALPHA, .lowpass = GCC_LP_ALPHA
+    };
+    if (!noise_cal_service_init(&capture, es7210_ret == ESP_OK))
+        ESP_LOGE(TAG, "Noise calibration unavailable; normal localization continues");
     doa_tracker_init(&s_doa_tracker, DOA_TRACK_MIN_CONF);
     s_doa_tracker.acquisition_frames = 5U;
     doa_display_gate_init(&s_doa_display_gate);

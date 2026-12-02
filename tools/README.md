@@ -25,6 +25,8 @@ python -m pytest tests -q
 | `check_fractional_doa.py` | 对比小数采样延时下的相关插值误差，仅算法回归 |
 | `doa_bench.py` | 早期可复现的合成噪声/啁啾/短声基准，不作为真实素材的替代 |
 | `upload_server.py` | 板级自检录音接收及本机浏览器回放 |
+| `distance_audio_bench.py` | 固定距离真实录音逐档降低播放幅度，按板端时间汇总方向/接受比例/溢出 |
+| `distance_pcm_analyze.py` | CRC/序列校验通过的四通道实录，重放当前C处理逻辑及候选门限 |
 | `package_source.py` | 从指定Git提交生成源码ZIP，检查构建产物/私有配置并生成SHA256 |
 
 `playback_*`和`sim_doa.py`为保留的早期工具，包含旧参数/固定端口，不能认为它们始终与当前固件等价。正式对照优先用上述显式参数脚本及实际C代码重放。
@@ -40,6 +42,14 @@ python tools/analyze_audio_suite.py tools/recheck.log tools/extended_recheck.log
 ```
 
 峰值先归一化到0.30，`--gain 1`为0.30、`--gain 2`为0.60，并不是声压级标定；实际声压还受系统音量和扬声器影响。可用`--repeat 2`重复选定素材，`--channel left/right`分别测试两个扬声器，避免把多个物理发声点误当作单源。
+
+固定距离降幅测试（系统音量不变，默认单独左声道）：
+
+```powershell
+python tools/distance_audio_bench.py --port COM23 --levels="0,-6,-12" --out .fetch/distance/check.json
+```
+
+这里0dB是素材归一化峰值0.60，-6/-12dB是相对播放文件幅度，不是实测声压。诊断日志是抽样且有事件触发偏重，`accepted_fraction`只能称为记录内接受比例，不能称定位准确率。参考方位默认宽范围180°～270°，实际使用需按摆位判断，不能作为精确真值。USB中断时停止统计，不跨断点拼接；PCM工具保存已校验前缀但标明`interrupted`，只有`distance_pcm_analyze.py --checked-prefix`显式允许分析中断前完整播放片段，且CRC错误/序号缺失/采样溢出必须全为0。
 
 完整音乐测试接受用户自己的PCM WAV，不自动生成/循环片段：
 

@@ -8,9 +8,12 @@
 
 #ifdef ESP_PLATFORM
 #include "dsps_fft2r.h"
+#include "esp_attr.h"
 #define FFT_ALIGN __attribute__((aligned(16)))
+#define GCC_HOT IRAM_ATTR
 #else
 #define FFT_ALIGN
+#define GCC_HOT
 #endif
 
 #ifndef M_PI
@@ -91,6 +94,8 @@ static float s_frequency_weight[GCC_FFT_SIZE / 2 + 1];
 static float s_noise_power[MIC_COUNT][GCC_FFT_SIZE / 2 + 1];
 static bool s_noise_learning;
 static bool s_noise_initialized;
+static bool s_noise_calibrated;
+static int s_noise_rate, s_noise_frame;
 static bool s_spectral_history_valid;
 static bool s_instant_enabled = true;
 
@@ -101,14 +106,45 @@ void gcc_phat_set_instant_enabled(bool enabled)
 
 void gcc_phat_set_noise_learning(bool enabled)
 {
-    s_noise_learning = enabled;
+    s_noise_learning = enabled && !s_noise_calibrated;
+}
+
+float gcc_phat_frame_power(unsigned ch, unsigned bin)
+{
+    if (ch >= MIC_COUNT || bin >= GCC_NOISE_BINS) return NAN;
+    cpx_t x = s_spectrum[ch][bin];
+    return x.re * x.re + x.im * x.im;
+}
+
+bool gcc_phat_apply_noise_profile(const float power[4][GCC_NOISE_BINS],
+                                   int sample_rate, int frame_len)
+{
+    if (!power || sample_rate <= 0 || frame_len != s_frame_len) return false;
+    for (unsigned ch = 0; ch < 4; ++ch)
+        for (unsigned k = 0; k < GCC_NOISE_BINS; ++k)
+            if (!isfinite(power[ch][k]) || power[ch][k] < 0 || power[ch][k] > 1e6f)
+                return false;
+    memcpy(s_noise_power, power, sizeof(s_noise_power));
+    s_noise_rate = sample_rate;
+    s_noise_frame = frame_len;
+    s_noise_initialized = s_noise_calibrated = true;
+    s_noise_learning = false;
+    gcc_phat_reset_history();
+    return true;
 }
 
 static float foreground_weight(int pair, int k, float pi, float pj)
 {
     if (!s_noise_initialized) return 1.0f;
-    float wi = fmaxf(0.0f, 1.0f - s_noise_power[s_pairs[pair][0]][k] / (pi + 1e-12f));
-    float wj = fmaxf(0.0f, 1.0f - s_noise_power[s_pairs[pair][1]][k] / (pj + 1e-12f));
+    /* Saved quiet PSD uses a conservative Wiener-like soft mask. Reserve
+     * 20% noise-estimation margin and a 2% gain floor: small environmental
+     * changes must not permanently erase weak external sound frequencies.
+     * Only multiply the CROSS-spectrum magnitude; channel phase stays intact.
+     * No saved profile keeps the original automatic-learning behavior. */
+    float subtract = s_noise_calibrated ? .8f : 1.f;
+    float minimum = s_noise_calibrated ? .02f : 0.f;
+    float wi = fmaxf(minimum, 1.0f - subtract * s_noise_power[s_pairs[pair][0]][k] / (pi + 1e-12f));
+    float wj = fmaxf(minimum, 1.0f - subtract * s_noise_power[s_pairs[pair][1]][k] / (pj + 1e-12f));
     return sqrtf(wi * wj);
 }
 
@@ -144,7 +180,7 @@ static void prepare_fft_tables(void)
 #endif
 }
 
-static void fft_forward(cpx_t *x)
+static void GCC_HOT fft_forward(cpx_t *x)
 {
 #ifdef ESP_PLATFORM
     dsps_fft2r_fc32_aes3_((float *)x, GCC_FFT_SIZE, (float *)s_twiddle);
@@ -179,7 +215,7 @@ static void fft_forward(cpx_t *x)
 #endif
 }
 
-static void fft_inverse(cpx_t *x)
+static void GCC_HOT fft_inverse(cpx_t *x)
 {
     for (int i = 0; i < GCC_FFT_SIZE; ++i) x[i].im = -x[i].im;
     fft_forward(x);
@@ -190,7 +226,7 @@ static void fft_inverse(cpx_t *x)
     }
 }
 
-static float correlation_at(const float *corr, float delay)
+static float GCC_HOT correlation_at(const float *corr, float delay)
 {
     /* Delays are bounded by the microphone aperture. Truncation plus this
      * correction is floor() for either sign, without a libm call per steering
@@ -228,7 +264,7 @@ static float pair_max_delay_samples(uint8_t pair_index, int sample_rate)
     return pair_spacing_m(pair_index) * (float)sample_rate / SOUND_SPEED_MPS;
 }
 
-static float pair_peak_quality(const float *corr, float max_delay_samples)
+static float GCC_HOT pair_peak_quality(const float *corr, float max_delay_samples)
 {
     int lag_limit = (int)ceilf(max_delay_samples) + 1;
     if (lag_limit < 1) lag_limit = 1;
@@ -372,7 +408,7 @@ void gcc_phat_reset_history(void)
     memset(s_cross_ema, 0, sizeof(s_cross_ema));
 }
 
-static void measure_peak(const float *scores, float *angle_out,
+static void GCC_HOT measure_peak(const float *scores, float *angle_out,
                          float *score_out, float *second_out,
                          float *confidence_out, float *mirror_out)
 {
@@ -409,6 +445,9 @@ void gcc_phat_init(int frame_len)
     if (s_initialized && s_frame_len == frame_len) return;
 
     s_frame_len = frame_len;
+    if (s_noise_calibrated && s_noise_frame != frame_len) {
+        s_noise_initialized = s_noise_calibrated = false;
+    }
     for (int i = 0; i < frame_len; ++i) {
         s_window[i] = 0.5f * (1.0f - cosf(2.0f * M_PI * (float)i /
                                          (float)(frame_len - 1)));
@@ -440,7 +479,10 @@ void gcc_phat_init(int frame_len)
              frame_len, GCC_FFT_SIZE, SRP_STEP_DEG);
 }
 
-bool gcc_phat_estimate_4ch(const int16_t *mic[4], int n_samples,
+/* The board runs conservative 20MHz flash. Keep the ~13KB hot DSP code in
+ * internal instruction RAM, so Wi-Fi/LED activity cannot evict it repeatedly
+ * from the flash instruction cache. Same math, sample rate and geometry. */
+bool GCC_HOT gcc_phat_estimate_4ch(const int16_t *mic[4], int n_samples,
                            int sample_rate, gcc_phat_result_t *out)
 {
     if (!out) return false;
@@ -470,7 +512,8 @@ bool gcc_phat_estimate_4ch(const int16_t *mic[4], int n_samples,
             s_frequency_weight[k] = sqrtf(1800.0f * GCC_FFT_SIZE / ((float)k * sample_rate));
         }
         gcc_phat_reset_history();
-        s_noise_initialized = false;
+        s_noise_calibrated = s_noise_calibrated && s_noise_rate == sample_rate && s_noise_frame == count;
+        s_noise_initialized = s_noise_calibrated;
     }
     float channel_energy[MIC_COUNT] = {0.0f};
     float max_energy = 0.0f;
